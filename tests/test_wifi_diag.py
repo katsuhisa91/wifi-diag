@@ -270,5 +270,205 @@ class MainTest(unittest.TestCase):
         self.assertIn("terminal", str(ctx.exception.code))
 
 
+def probe_result(state):
+    return {
+        "ok": wd.Probe("200", 9.0, 500, 10, -32.0),
+        "broken": wd.Probe("200", 0.4, 700, 500, -32.0),
+        "weak": wd.Probe(None, 0.0, 300, 200, -78.0),
+        "no_wifi": wd.Probe(None, 0.0, 0, 0, None),
+    }[state]
+
+
+class ProbeTest(unittest.TestCase):
+    def test_states(self):
+        self.assertEqual(probe_result("ok").state, "ok")
+        self.assertEqual(probe_result("broken").state, "broken")
+        self.assertEqual(probe_result("weak").state, "weak")
+        self.assertEqual(probe_result("no_wifi").state, "no_wifi")
+
+    def test_failed_upload_at_strong_signal_is_broken(self):
+        self.assertEqual(wd.Probe(None, 0.0, 20, 18, -35.0).state, "broken")
+
+    def test_upload_ok_with_too_few_frames_is_ok(self):
+        self.assertEqual(wd.Probe("200", 9.0, 10, 9, -35.0).state, "ok")
+
+    def test_probe_sums_lqm_lines_written_during_the_upload(self):
+        lines = "\n".join([
+            lqm("2026-12-12 23:00:00.000", rssi=-31, txf=744, txr=2068),
+            lqm("2026-12-12 23:00:05.000", rssi=-33, txf=1030, txr=651),
+        ])
+        curl = mock.Mock(returncode=0, stdout=b"200 50000")
+        with mock.patch("subprocess.run", return_value=curl), \
+                mock.patch.object(wd, "log_show", return_value=lines) as log_show, \
+                mock.patch("time.sleep"):
+            p = wd.probe()
+        self.assertEqual((p.code, p.txf, p.txr, p.rssi), ("200", 1774, 2719, -32.0))
+        self.assertAlmostEqual(p.mbps, 0.4)
+        self.assertEqual(log_show.call_args[0][0][0], "--start")
+        self.assertEqual(p.state, "broken")
+
+    def test_failed_curl_is_no_upload(self):
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=28, stdout=b"000 0")):
+            self.assertEqual(wd.upload(), (None, 0.0))
+
+
+class FixTest(unittest.TestCase):
+    def setUp(self):
+        wd.set_lang("en")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = mock.patch.object(wd, "LOG_DIR", self.tmp.name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_fix(self, probes, ssids=(), force=False, power=(True, ""), joins=None):
+        joins = joins or {}
+        with mock.patch.object(wd, "probe", side_effect=[probe_result(s) for s in probes]) as probe, \
+                mock.patch.object(wd, "power_cycle", return_value=power) as power_cycle, \
+                mock.patch.object(wd, "join", side_effect=lambda s: joins.get(s, (True, ""))) as join:
+            out = "\n".join(wd.run_fix(list(ssids), force))
+        return out, probe, power_cycle, join
+
+    def fix_log(self):
+        with open(os.path.join(self.tmp.name, "fix.log")) as f:
+            return f.read().splitlines()
+
+    def test_does_nothing_when_the_uplink_works(self):
+        out, probe, power_cycle, join = self.run_fix(["ok"])
+        self.assertIn("Nothing to fix", out)
+        power_cycle.assert_not_called()
+        join.assert_not_called()
+
+    def test_does_nothing_on_weak_signal(self):
+        out, _, power_cycle, _ = self.run_fix(["weak"])
+        self.assertIn("Move closer", out)
+        power_cycle.assert_not_called()
+
+    def test_stops_after_the_first_remedy_that_works(self):
+        out, probe, power_cycle, join = self.run_fix(["broken", "ok"], ssids=["Home-2G"])
+        self.assertIn("Fixed by: Wi-Fi off/on", out)
+        power_cycle.assert_called_once()
+        join.assert_not_called()
+        self.assertEqual(probe.call_count, 2)
+
+    def test_tries_ssids_in_order_after_power_cycle(self):
+        out, _, _, join = self.run_fix(["broken", "broken", "broken", "ok"], ssids=["Home-WPA3", "Home-2G"])
+        self.assertEqual([c.args[0] for c in join.call_args_list], ["Home-WPA3", "Home-2G"])
+        self.assertIn("Fixed by: join Home-2G", out)
+
+    def test_skips_a_step_that_cannot_run(self):
+        out, probe, _, _ = self.run_fix(["broken", "ok"], ssids=["Gone", "Home-2G"],
+                                        power=(False, "no IP address on en0 within 30 seconds"),
+                                        joins={"Gone": (False, "Could not find network Gone.")})
+        self.assertIn("could not run it: no IP address", out)
+        self.assertIn("could not run it: Could not find network Gone.", out)
+        self.assertIn("Fixed by: join Home-2G", out)
+        self.assertEqual(probe.call_count, 2)
+
+    def test_gives_up_with_reboot_advice(self):
+        out, _, _, _ = self.run_fix(["broken", "broken"])
+        self.assertIn("Reboot the Mac", out)
+        self.assertIn("sudo killall airportd", out)
+        self.assertIn("--try-ssid", out, "without SSIDs, suggest adding one")
+
+    def test_force_runs_even_when_ok(self):
+        out, _, power_cycle, _ = self.run_fix(["ok", "ok"], force=True)
+        power_cycle.assert_called_once()
+        self.assertIn("Fixed by: Wi-Fi off/on", out)
+
+    def test_records_every_attempt(self):
+        self.run_fix(["broken", "broken", "ok"], ssids=["Home-2G"])
+        log = self.fix_log()
+        self.assertEqual([line.split("\t")[1:3] for line in log],
+                         [["before", "broken"], ["power-cycle", "broken"], ["join:Home-2G", "ok"]])
+        self.assertIn("txRetrans=500", log[0])
+
+    def test_record_does_not_depend_on_language(self):
+        wd.set_lang("ja")
+        out, _, _, _ = self.run_fix(["broken", "ok"])
+        self.assertIn("直った方法: Wi-Fi のオフ/オン", out)
+        self.assertEqual(self.fix_log()[1].split("\t")[1], "power-cycle")
+
+    def test_japanese_fix_output(self):
+        wd.set_lang("ja")
+        out, _, _, _ = self.run_fix(["broken", "broken", "broken"], ssids=["Home-2G"])
+        self.assertIn("異常（電波は強いのに上りが壊れている）", out)
+        self.assertIn("試す: Home-2G に接続", out)
+        self.assertIn("Mac を再起動してください", out)
+        self.assertNotIn("--try-ssid で", out, "the SSID hint is only for runs without --try-ssid")
+
+    def test_join_treats_networksetup_output_as_failure(self):
+        res = mock.Mock(returncode=0, stdout="Failed to join network Home. Error: -3900\n", stderr="")
+        with mock.patch("subprocess.run", return_value=res), mock.patch.object(wd, "wait_for_ip") as wait:
+            ok, detail = wd.join("Home")
+        self.assertFalse(ok)
+        self.assertIn("-3900", detail)
+        wait.assert_not_called()
+
+    def test_join_success_waits_for_an_address(self):
+        res = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch("subprocess.run", return_value=res), \
+                mock.patch.object(wd, "wait_for_ip", return_value=True):
+            self.assertEqual(wd.join("Home"), (True, ""))
+
+    def test_power_cycle_turns_wifi_off_then_on(self):
+        with mock.patch("subprocess.run") as run, mock.patch("time.sleep"), \
+                mock.patch.object(wd, "wait_for_ip", return_value=True):
+            self.assertEqual(wd.power_cycle(), (True, ""))
+        self.assertEqual([c.args[0][-1] for c in run.call_args_list], ["off", "on"])
+
+    def test_wait_for_ip_gives_up(self):
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=1, stdout="")), \
+                mock.patch("time.sleep"):
+            self.assertFalse(wd.wait_for_ip(timeout=3))
+
+    def test_cli_rejects_try_ssid_without_fix(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            wd.main(["--try-ssid", "Home"])
+
+    def cli_stderr(self, argv, env_lang="en_US.UTF-8"):
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"LANG": env_lang, "LC_ALL": "", "LC_MESSAGES": ""}), \
+                contextlib.redirect_stderr(buf), contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            wd.main(argv)
+        return buf.getvalue()
+
+    def test_cli_errors_and_help_follow_the_language(self):
+        self.assertIn("--try-ssid and --force need --fix", self.cli_stderr(["--try-ssid", "Home"]))
+        self.assertIn("--fix と一緒に使ってください", self.cli_stderr(["--try-ssid", "Home", "--lang", "ja"]))
+        self.assertIn("--fix と一緒に使ってください", self.cli_stderr(["--try-ssid", "Home"], env_lang="ja_JP.UTF-8"))
+        self.assertIn("--input とは一緒に使えません", self.cli_stderr(["--fix", "--input", "x.log", "--lang=ja"]))
+        ja_help = self.cli_stderr(["--help", "--lang", "ja"])
+        self.assertIn("統合ログから調べる", ja_help)
+        self.assertIn("このヘルプを表示して終了する", ja_help)
+        self.assertNotIn("show this help message", ja_help)
+        en_help = self.cli_stderr(["--help", "--lang", "en"])
+        self.assertIn("connected but not working", en_help)
+        self.assertIn("show this help message and exit", en_help)
+
+    def test_cli_rejects_fix_with_input(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            wd.main(["--fix", "--input", "x.log"])
+
+
+class SkillTest(unittest.TestCase):
+    SKILL_DIR = os.path.join(os.path.dirname(__file__), "..", "skills", "wifi-diag")
+
+    def test_frontmatter_has_name_and_description(self):
+        with open(os.path.join(self.SKILL_DIR, "SKILL.md")) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("---\n"))
+        front = text.split("---\n")[1]
+        fields = dict(line.split(": ", 1) for line in front.strip().splitlines())
+        self.assertEqual(fields["name"], "wifi-diag")
+        self.assertGreater(len(fields["description"]), 50)
+        self.assertLessEqual(len(fields["description"]), 1024)
+
+    def test_bundled_script_is_the_main_script(self):
+        bundled = os.path.join(self.SKILL_DIR, "scripts", "wifi_diag.py")
+        main = os.path.join(os.path.dirname(__file__), "..", "wifi_diag.py")
+        self.assertTrue(os.path.samefile(bundled, main))
+
+
 if __name__ == "__main__":
     unittest.main()

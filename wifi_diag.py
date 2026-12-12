@@ -22,12 +22,18 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
 __version__ = "0.1.0"
 
 LOG = "/usr/bin/log"  # zsh has a builtin called `log`; always use the full path
+LOG_DIR = "~/Library/Logs/wifi-diag"
+WIFI_IF = "en0"
+UPLOAD_URL = "https://speed.cloudflare.com/__up"
+UPLOAD_BYTES = 2_000_000
+LQM_INTERVAL = 5  # seconds between airportd LQM lines
 
 PREDICATE = (
     '(process == "airportd" AND ('
@@ -159,6 +165,77 @@ MESSAGES = {
         "  -> to see LQM right after the load: `wifi-diag --last 2m`",
         "  → 負荷をかけた直後の LQM を見るには `wifi-diag --last 2m`",
     ),
+    "h_desc": (
+        "Diagnose a Mac's Wi-Fi that is connected but not working, from the unified log.",
+        "つながっているのに通信できない Mac の Wi-Fi を、統合ログから調べる。",
+    ),
+    "h_last": ("how far back to look (e.g. 30m, 2h, 2d). Default: 1h", "どこまでさかのぼるか（例: 30m, 2h, 2d）。既定は 1h"),
+    "h_start": ('start time "YYYY-MM-DD HH:MM[:SS]"', '開始時刻 "YYYY-MM-DD HH:MM[:SS]"'),
+    "h_end": ('end time "YYYY-MM-DD HH:MM[:SS]"', '終了時刻 "YYYY-MM-DD HH:MM[:SS]"'),
+    "h_input": ("read a saved log (log show --style compact) instead of the system log",
+                "システムのログの代わりに、保存したログ（log show --style compact）を読む"),
+    "h_bad_only": ("only show broken minutes in the table", "表には異常な分だけ表示する"),
+    "h_no_events": ("omit the event list (the verdict still shows events before each broken span)",
+                    "イベントの一覧を省く（判定には異常区間の直前のイベントが出る）"),
+    "h_live": ("check reachability and upload over en0 now (sends 2 MB of zeros to speed.cloudflare.com)",
+               "今の疎通と上り送信を en0 で確かめる（speed.cloudflare.com にゼロ埋めの 2MB を送る）"),
+    "h_no_save": ("do not save the raw log to ~/Library/Logs/wifi-diag", "生ログを ~/Library/Logs/wifi-diag に保存しない"),
+    "h_fix": (
+        "if the uplink is broken now, try Wi-Fi off/on, then each --try-ssid, checking after each with a 2 MB upload; "
+        "stops at the first that works",
+        "今上りが壊れていれば、Wi-Fi のオフ/オン、続いて各 --try-ssid を試す。1 つごとに 2MB の送信で確かめ、直ったところで止める",
+    ),
+    "h_try_ssid": ("with --fix: a known network to join if Wi-Fi off/on doesn't help (repeatable, tried in order)",
+                   "--fix と一緒に: オフ/オンで直らないときに接続する既知のネットワーク（複数指定可、指定順に試す）"),
+    "h_force": ("with --fix: run the remedies even if the uplink looks fine", "--fix と一緒に: 上りが正常でも試す"),
+    "h_lang": ("output language (default: from LANG)", "表示の言語（既定は LANG に従う）"),
+    "h_help": ("show this help message and exit", "このヘルプを表示して終了する"),
+    "h_version": ("show the version and exit", "バージョンを表示して終了する"),
+    "err_need_fix": ("--try-ssid and --force need --fix", "--try-ssid と --force は --fix と一緒に使ってください"),
+    "err_fix_input": ("--fix works on this Mac now; it can't be combined with --input",
+                      "--fix は今のこの Mac に対して動くので、--input とは一緒に使えません"),
+    "fix_title": ("# Wi-Fi fix", "# Wi-Fi の修正"),
+    "fix_header": (
+        "## Check, then try remedies short of a reboot (each check uploads 2 MB over en0)",
+        "## 確かめて、再起動以外の方法を試す（確認のたびに en0 で 2MB を送信）",
+    ),
+    "fix_probe": ("upload {up} / retrans {rt} / RSSI {rssi} -> {state}", "上り送信 {up} / 再送 {rt} / RSSI {rssi} → {state}"),
+    "fix_up_ok": ("HTTP {code} {mbps:.1f} Mbps", "HTTP {code} {mbps:.1f} Mbps"),
+    "fix_rt": ("{txr}/{txf} = {pct:.0f}%", "{txr}/{txf} = {pct:.0f}%"),
+    "fix_rt_few": ("too few frames ({txf})", "フレームが少なく判定外（{txf}）"),
+    "state_ok": ("OK", "正常"),
+    "state_broken": ("BROKEN (strong signal, failing uplink)", "異常（電波は強いのに上りが壊れている）"),
+    "state_weak": ("weak signal", "電波が弱い"),
+    "state_no_wifi": ("not connected to Wi-Fi", "Wi-Fi につながっていない"),
+    "fix_before": ("- now: {res}", "- 現在: {res}"),
+    "fix_after": ("  after: {res}", "  結果: {res}"),
+    "fix_skip_ok": ("- The uplink works. Nothing to fix. (--force runs the remedies anyway)",
+                    "- 上りは正常です。直すものはありません（--force を付けると、それでも試します）"),
+    "fix_skip_weak": ("- The signal is weak, which explains the retransmissions. Move closer to the access point.",
+                      "- 電波が弱く、再送の多さはそれで説明がつきます。アクセスポイントに近づいてください。"),
+    "fix_skip_no_wifi": ("- Not connected to Wi-Fi. Join a network first.",
+                         "- Wi-Fi につながっていません。先にネットワークに接続してください。"),
+    "step_power": ("Wi-Fi off/on", "Wi-Fi のオフ/オン"),
+    "step_join": ("join {ssid}", "{ssid} に接続"),
+    "fix_try": ("- trying: {name}", "- 試す: {name}"),
+    "fix_step_failed": ("  could not run it: {detail}", "  実行できなかった: {detail}"),
+    "fix_no_ip": ("no IP address on en0 within 30 seconds", "30 秒以内に en0 に IP アドレスが付かなかった"),
+    "fix_fixed": ("- Fixed by: {name}", "- 直った方法: {name}"),
+    "fix_give_up": (
+        "- Nothing worked. Reboot the Mac (it resets the Wi-Fi chip). Run wifi-diag before rebooting if you want a record.\n"
+        "  Deeper resets that need an administrator, if you want to try them first:\n"
+        "    sudo ifconfig en0 down; sudo ifconfig en0 up\n"
+        "    sudo killall airportd",
+        "- どれも効きませんでした。Mac を再起動してください（Wi-Fi チップが初期化されます）。記録を残すなら再起動の前に wifi-diag を実行してください。\n"
+        "  先に試したい場合の、管理者権限が要る深めの方法:\n"
+        "    sudo ifconfig en0 down; sudo ifconfig en0 up\n"
+        "    sudo killall airportd",
+    ),
+    "fix_hint_ssid": (
+        "- Next time, add --try-ssid with another known network (e.g. the 2.4 GHz SSID of the same router) to try more.",
+        "- 次回は --try-ssid で別の既知のネットワーク（同じルーターの 2.4GHz の SSID など）を指定すると、試す方法が増えます。",
+    ),
+    "fix_log": ("Record: {path}", "記録: {path}"),
     "na": ("none", "なし"),
     "unknown": ("unknown", "不明"),
     "failed": ("failed", "失敗"),
@@ -439,13 +516,17 @@ def clip(text: str, start: str | None, end: str | None) -> str:
 
 
 def run_log(args: argparse.Namespace) -> str:
-    cmd = [LOG, "show", "--style", "compact", "--predicate", PREDICATE]
     if args.start:
-        cmd += ["--start", with_seconds(args.start)]
+        range_args = ["--start", with_seconds(args.start)]
         if args.end:
-            cmd += ["--end", with_seconds(args.end)]
+            range_args += ["--end", with_seconds(args.end)]
     else:
-        cmd += ["--last", args.last]
+        range_args = ["--last", args.last]
+    return log_show(range_args)
+
+
+def log_show(range_args: list[str]) -> str:
+    cmd = [LOG, "show", "--style", "compact", "--predicate", PREDICATE] + range_args
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     except FileNotFoundError:
@@ -481,51 +562,197 @@ def live_check() -> list[str]:
             capture_output=True, text=True,
         )
         out.append(t("live_http", res=res.stdout or t("failed")))
-        # Put load on the uplink: 2 MB of zeros, so LQM shows whether retransmissions climb.
-        res = subprocess.run(
-            ["curl", "--interface", "en0", "-s", "-o", "/dev/null", "-m", "20",
-             "-w", "%{http_code} %{speed_upload}", "--data-binary", "@-", "https://speed.cloudflare.com/__up"],
-            input=b"\0" * 2_000_000, capture_output=True,
-        )
-        parts = res.stdout.decode().split()
-        if len(parts) == 2:
-            out.append(t("live_upload", code=parts[0], mbps=float(parts[1]) * 8 / 1e6))
+        code, mbps = upload()
+        if code:
+            out.append(t("live_upload", code=code, mbps=mbps))
         else:
             out.append(t("live_upload_fail"))
     out.append(t("live_hint"))
     return out
 
 
-def save_raw(text: str) -> str:
-    d = os.path.expanduser("~/Library/Logs/wifi-diag")
+def upload() -> tuple[str | None, float]:
+    """Put load on the uplink: send 2 MB of zeros over Wi-Fi. Returns (HTTP status, Mbps)."""
+    res = subprocess.run(
+        ["curl", "--interface", WIFI_IF, "-s", "-o", "/dev/null", "-m", "20",
+         "-w", "%{http_code} %{speed_upload}", "--data-binary", "@-", UPLOAD_URL],
+        input=b"\0" * UPLOAD_BYTES, capture_output=True,
+    )
+    parts = res.stdout.decode().split()
+    if res.returncode != 0 or len(parts) != 2 or parts[0] == "000":
+        return None, 0.0
+    return parts[0], float(parts[1]) * 8 / 1e6
+
+
+def log_dir() -> str:
+    d = os.path.expanduser(LOG_DIR)
     os.makedirs(d, exist_ok=True)
-    path = os.path.join(d, dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".log")
+    return d
+
+
+def save_raw(text: str) -> str:
+    path = os.path.join(log_dir(), dt.datetime.now().strftime("%Y%m%d-%H%M%S") + ".log")
     with open(path, "w") as f:
         f.write(text)
     return path
 
 
+# ---------------------------------------------------------------------------
+# --fix: try remedies short of a reboot, and record which one worked
+# ---------------------------------------------------------------------------
+@dataclass
+class Probe:
+    """Result of one upload over Wi-Fi plus the LQM lines written while it ran."""
+    code: str | None   # HTTP status of the upload, None if it failed
+    mbps: float
+    txf: int
+    txr: int
+    rssi: float | None  # None when no LQM line was written (not associated)
+
+    @property
+    def ratio(self) -> float | None:
+        return self.txr / self.txf if self.txf >= MIN_FRAMES else None
+
+    @property
+    def state(self) -> str:
+        """ok, broken (the symptom), weak (signal explains it) or no_wifi."""
+        r = self.ratio
+        if self.code and (r is None or r < BAD_RETRANS):
+            return "ok"
+        if self.rssi is None:
+            return "no_wifi"
+        if self.rssi <= GOOD_RSSI:
+            return "weak"
+        return "broken"
+
+
+def probe() -> Probe:
+    start = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    code, mbps = upload()
+    time.sleep(LQM_INTERVAL + 1)  # let airportd write the LQM line that covers the upload
+    minutes = parse(log_show(["--start", start])).minutes.values()
+    rssi = [r for m in minutes for r in m.rssi]
+    return Probe(code, mbps, sum(m.txf for m in minutes), sum(m.txr for m in minutes),
+                 sum(rssi) / len(rssi) if rssi else None)
+
+
+def wait_for_ip(timeout: int = 30) -> bool:
+    for _ in range(timeout):
+        res = subprocess.run(["ipconfig", "getifaddr", WIFI_IF], capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            return True
+        time.sleep(1)
+    return False
+
+
+def power_cycle() -> tuple[bool, str]:
+    """Turn Wi-Fi off and on. The Mac then rejoins its preferred network by itself."""
+    subprocess.run(["networksetup", "-setairportpower", WIFI_IF, "off"], capture_output=True, text=True)
+    time.sleep(3)
+    subprocess.run(["networksetup", "-setairportpower", WIFI_IF, "on"], capture_output=True, text=True)
+    return (True, "") if wait_for_ip() else (False, t("fix_no_ip"))
+
+
+def join(ssid: str) -> tuple[bool, str]:
+    """Join a known network. The password comes from the keychain."""
+    res = subprocess.run(["networksetup", "-setairportnetwork", WIFI_IF, ssid], capture_output=True, text=True)
+    # networksetup reports failure on stdout and may still exit 0
+    msg = (res.stdout + res.stderr).strip()
+    if res.returncode != 0 or msg:
+        return False, msg or f"exit {res.returncode}"
+    return (True, "") if wait_for_ip() else (False, t("fix_no_ip"))
+
+
+def describe(p: Probe) -> str:
+    up = t("fix_up_ok", code=p.code, mbps=p.mbps) if p.code else t("failed")
+    r = p.ratio
+    rt = t("fix_rt", txr=p.txr, txf=p.txf, pct=r * 100) if r is not None else t("fix_rt_few", txf=p.txf)
+    rssi = f"{p.rssi:.0f} dBm" if p.rssi is not None else t("na")
+    return t("fix_probe", up=up, rt=rt, rssi=rssi, state=t(f"state_{p.state}"))
+
+
+def record(step: str, p: Probe | None, note: str = "") -> None:
+    """Append one line per attempt, so we learn over time which remedy works."""
+    fields = [dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), step]
+    if p:
+        fields += [p.state, f"http={p.code}", f"mbps={p.mbps:.1f}", f"txFrames={p.txf}", f"txRetrans={p.txr}",
+                   f"rssi={'' if p.rssi is None else round(p.rssi)}"]
+    if note:
+        fields.append(note)
+    with open(os.path.join(log_dir(), "fix.log"), "a") as f:
+        f.write("\t".join(fields) + "\n")
+
+
+def run_fix(ssids: list[str], force: bool) -> list[str]:
+    out = ["", t("fix_header")]
+    before = probe()
+    out.append(t("fix_before", res=describe(before)))
+    record("before", before)
+    if before.state != "broken" and not force:
+        return out + [t(f"fix_skip_{before.state}")]
+
+    # (id written to fix.log regardless of language, name shown to the user, action)
+    steps: list[tuple[str, str, callable]] = [("power-cycle", t("step_power"), power_cycle)]
+    steps += [(f"join:{s}", t("step_join", ssid=s), lambda s=s: join(s)) for s in ssids]
+    for step_id, name, action in steps:
+        out.append(t("fix_try", name=name))
+        ok, detail = action()
+        if not ok:
+            out.append(t("fix_step_failed", detail=detail))
+            record(step_id, None, detail)
+            continue
+        after = probe()
+        out.append(t("fix_after", res=describe(after)))
+        record(step_id, after)
+        if after.state == "ok":
+            return out + [t("fix_fixed", name=name), t("fix_log", path=os.path.join(log_dir(), "fix.log"))]
+    hint = [] if ssids else [t("fix_hint_ssid")]
+    return out + [t("fix_give_up")] + hint + [t("fix_log", path=os.path.join(log_dir(), "fix.log"))]
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="wifi-diag",
-        description="Diagnose a Mac's Wi-Fi that is connected but not working, from the unified log.",
-    )
-    p.add_argument("--last", default="1h", help="how far back to look (e.g. 30m, 2h, 2d). Default: 1h")
-    p.add_argument("--start", help='start time "YYYY-MM-DD HH:MM[:SS]"')
-    p.add_argument("--end", help='end time "YYYY-MM-DD HH:MM[:SS]"')
-    p.add_argument("--input", metavar="FILE", help="read a saved log (log show --style compact) instead of the system log")
-    p.add_argument("--bad-only", action="store_true", help="only show broken minutes in the table")
-    p.add_argument("--no-events", action="store_true", help="omit the event list (the verdict still shows events before each broken span)")
-    p.add_argument("--live", action="store_true", help="check reachability and upload over en0 now (sends 2 MB of zeros to speed.cloudflare.com)")
-    p.add_argument("--no-save", action="store_true", help="do not save the raw log to ~/Library/Logs/wifi-diag")
-    p.add_argument("--lang", choices=["en", "ja"], help="output language (default: from LANG)")
-    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    """Help texts follow the current language, so call set_lang() first."""
+    p = argparse.ArgumentParser(prog="wifi-diag", description=t("h_desc"), add_help=False)
+    p.add_argument("-h", "--help", action="help", help=t("h_help"))
+    p.add_argument("--last", default="1h", help=t("h_last"))
+    p.add_argument("--start", help=t("h_start"))
+    p.add_argument("--end", help=t("h_end"))
+    p.add_argument("--input", metavar="FILE", help=t("h_input"))
+    p.add_argument("--bad-only", action="store_true", help=t("h_bad_only"))
+    p.add_argument("--no-events", action="store_true", help=t("h_no_events"))
+    p.add_argument("--live", action="store_true", help=t("h_live"))
+    p.add_argument("--no-save", action="store_true", help=t("h_no_save"))
+    p.add_argument("--fix", action="store_true", help=t("h_fix"))
+    p.add_argument("--try-ssid", action="append", default=[], metavar="SSID", help=t("h_try_ssid"))
+    p.add_argument("--force", action="store_true", help=t("h_force"))
+    p.add_argument("--lang", choices=["en", "ja"], help=t("h_lang"))
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}", help=t("h_version"))
     return p
 
 
+def lang_from_argv(argv: list[str]) -> str | None:
+    """Find --lang before argparse runs, so --help and errors are already in that language."""
+    for i, a in enumerate(argv):
+        if a == "--lang" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--lang="):
+            return a.split("=", 1)[1]
+    return None
+
+
 def main(argv: list[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
-    set_lang(args.lang)
+    argv = sys.argv[1:] if argv is None else argv
+    set_lang(lang_from_argv(argv))
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if (args.try_ssid or args.force) and not args.fix:
+        parser.error(t("err_need_fix"))
+    if args.fix:
+        if args.input:
+            parser.error(t("err_fix_input"))
+        print("\n".join([t("fix_title")] + run_fix(args.try_ssid, args.force)))
+        return
 
     if args.input:
         with open(args.input) as f:

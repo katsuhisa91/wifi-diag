@@ -40,6 +40,7 @@ wifi-diag --last 3h
 wifi-diag --start "2026-12-12 22:50" --end "2026-12-12 23:05"
 wifi-diag --bad-only          # only minutes that look broken
 wifi-diag --live              # also test Wi-Fi (en0) right now, including a 2 MB upload
+wifi-diag --fix               # if it's broken now, try remedies short of a reboot (see below)
 wifi-diag --input saved.log   # analyse a saved log (e.g. from someone else)
 wifi-diag --lang ja           # Japanese output (default follows LANG)
 ```
@@ -63,6 +64,36 @@ Each run saves the raw log lines to `~/Library/Logs/wifi-diag/` (skip with `--no
 - `--live` sends 2 MB of zeros to `speed.cloudflare.com` and a request to `captive.apple.com`, both forced over `en0`.
 - If a wired connection is preferred, normal traffic doesn't use Wi-Fi and most minutes have too few frames to judge. Use `--live` to put load on Wi-Fi.
 - Lines written in the first seconds after boot are timestamped in UTC.
+
+## Try to fix it without rebooting (`--fix`)
+
+```sh
+wifi-diag --fix
+wifi-diag --fix --try-ssid "MyHome-2G" --try-ssid "MyHome-WPA3"
+```
+
+`--fix` first uploads 2 MB over Wi-Fi and reads the link-quality lines written meanwhile. Only if the signal is strong and the uplink is failing does it try, in order:
+
+1. Turning Wi-Fi off and on.
+2. Joining each `--try-ssid` network (it must already be known to the Mac; the password comes from the keychain). Another SSID or band on the same router is a good first choice.
+
+After each step it uploads 2 MB again and stops at the first step that makes the uplink work. If nothing works, it tells you to reboot and prints the deeper resets that need an administrator (`ifconfig en0 down/up`, `killall airportd`), without running them.
+
+Every attempt is appended to `~/Library/Logs/wifi-diag/fix.log`, so over time you learn which remedy works on your Mac. **None of these is known to work yet**: in the case this tool was built from, Wi-Fi off/on did not help and only a reboot did. `--force` runs the steps even when the uplink looks fine, to check that they work on your Mac.
+
+## Use it from an AI agent
+
+`skills/wifi-diag/` is an [Agent Skill](https://agentskills.io): a `SKILL.md` that tells an agent when to run `wifi-diag`, how to pick the time range and how to read the output, plus the script itself (`scripts/wifi_diag.py`, a link to `wifi_diag.py`).
+
+For Claude Code, link it into your skills directory:
+
+```sh
+ln -s ~/wifi-diag/skills/wifi-diag ~/.claude/skills/wifi-diag
+```
+
+Then ask something like "my Wi-Fi is connected but nothing loads, what happened?". The agent needs to run the script outside its sandbox, because `log show` refuses to run sandboxed.
+
+Copy the folder with `cp -RL` rather than `cp -R` if you don't keep the repository, so the script is copied instead of the link.
 
 ## What to try when it says the radio link is failing
 
