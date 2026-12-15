@@ -54,7 +54,7 @@ Give the user, briefly:
 If the verdict says the uplink is failing **right now**, offer `wifi-diag --fix`. Run it only after the user agrees: it turns Wi-Fi off and on, and with `--try-ssid` it joins other networks, which interrupts the connection for a few seconds.
 
 - Ask which other known networks are fine to try, and pass them as `--try-ssid` in order. Another SSID or band of the same router is a good first choice; a different router (a phone hotspot, another access point) gets the user online but only avoids the problem.
-- It checks first and does nothing unless the signal is strong and the uplink is failing. Don't add `--force` unless the user wants to test the steps on a healthy connection.
+- It checks first and does nothing unless the signal is strong and Wi-Fi is either **broken** (high uplink retransmissions) or **stalled** (the upload fails with low retransmissions, usually with `DNSFailureSymptom` / `DatapathStall` from airportd). Tell the user which of the two it was: they are different failures. Don't add `--force` unless the user wants to test the steps on a healthy connection.
 - Report which step fixed it, or that nothing did. Every attempt is recorded in `~/Library/Logs/wifi-diag/fix.log`; read it when the user asks what has worked before.
 - If nothing worked, the script prints reset commands that need `sudo`. Show them; don't run them yourself.
 

@@ -40,7 +40,7 @@ wifi-diag --last 3h
 wifi-diag --start "2026-12-12 22:50" --end "2026-12-12 23:05"
 wifi-diag --bad-only          # only minutes that look broken
 wifi-diag --live              # also test Wi-Fi (en0) right now, including a 2 MB upload
-wifi-diag --fix               # if it's broken now, try remedies short of a reboot (see below)
+wifi-diag --fix               # if it's broken or stalled now, try remedies short of a reboot (see below)
 wifi-diag --input saved.log   # analyse a saved log (e.g. from someone else)
 wifi-diag --lang ja           # Japanese output (default follows LANG)
 ```
@@ -72,14 +72,19 @@ wifi-diag --fix
 wifi-diag --fix --try-ssid "MyHome-2G" --try-ssid "MyHome-WPA3"
 ```
 
-`--fix` first uploads 2 MB over Wi-Fi and reads the link-quality lines written meanwhile. Only if the signal is strong and the uplink is failing does it try, in order:
+`--fix` first uploads 2 MB over Wi-Fi and reads the log lines written meanwhile. It tells two failures apart when the signal is strong:
+
+- **broken**: the upload fails or crawls and 30% or more of the frames sent are retransmitted. The uplink of the radio link is failing.
+- **stalled**: the upload fails, but retransmissions are low. The radio carries frames, yet traffic does not get through; airportd usually reports `DNSFailureSymptom` and `DatapathStall` at the same time, and the number of seconds with such reports is shown.
+
+Only in one of these two states does it try, in order:
 
 1. Turning Wi-Fi off and on.
 2. Joining each `--try-ssid` network (it must already be known to the Mac; the password comes from the keychain). Another SSID or band on the same router is a good first choice.
 
-After each step it uploads 2 MB again and stops at the first step that makes the uplink work. If nothing works, it tells you to reboot and prints the deeper resets that need an administrator (`ifconfig en0 down/up`, `killall airportd`), without running them.
+After each step it uploads 2 MB again and stops at the first step that makes Wi-Fi work. If nothing works, it tells you to reboot, prints the deeper resets that need an administrator (`ifconfig en0 down/up`, `killall airportd`) without running them, and suggests switching to another network such as iPhone tethering to get back online meanwhile.
 
-Every attempt is appended to `~/Library/Logs/wifi-diag/fix.log`, so over time you learn which remedy works on your Mac. **None of these is known to work yet**: in the case this tool was built from, Wi-Fi off/on did not help and only a reboot did. `--force` runs the steps even when the uplink looks fine, to check that they work on your Mac.
+Every attempt is appended to `~/Library/Logs/wifi-diag/fix.log`: a `trying` line before each step and a line with the result after it, so a run that is cut short (Ctrl-C, or you switch networks by hand) still shows what was tried; Ctrl-C also writes an `interrupted` line. Over time you learn which remedy works on your Mac. **None of these is known to work yet**: in the cases this tool was built from, Wi-Fi off/on did not help and only a reboot or another network did. `--force` runs the steps even when Wi-Fi looks fine, to check that they work on your Mac.
 
 ## Use it from an AI agent
 

@@ -41,7 +41,9 @@ PREDICATE = (
     'OR eventMessage CONTAINS "Updated associated network" '
     'OR eventMessage CONTAINS "event=link_off" '
     'OR eventMessage CONTAINS "event=link_on" '
-    'OR eventMessage CONTAINS "Auto-join aborted"'
+    'OR eventMessage CONTAINS "Auto-join aborted" '
+    'OR eventMessage CONTAINS "DNSFailureSymptom detected" '
+    'OR eventMessage CONTAINS "for reason DatapathStall"'
     ')) OR (process == "configd" AND ('
     'eventMessage CONTAINS "link status" '
     'OR eventMessage CONTAINS "DHCP en0: BOUND" '
@@ -181,13 +183,14 @@ MESSAGES = {
                "今の疎通と上り送信を en0 で確かめる（speed.cloudflare.com にゼロ埋めの 2MB を送る）"),
     "h_no_save": ("do not save the raw log to ~/Library/Logs/wifi-diag", "生ログを ~/Library/Logs/wifi-diag に保存しない"),
     "h_fix": (
-        "if the uplink is broken now, try Wi-Fi off/on, then each --try-ssid, checking after each with a 2 MB upload; "
-        "stops at the first that works",
-        "今上りが壊れていれば、Wi-Fi のオフ/オン、続いて各 --try-ssid を試す。1 つごとに 2MB の送信で確かめ、直ったところで止める",
+        "if Wi-Fi is broken now (failing uplink, or traffic/DNS stalled), try Wi-Fi off/on, then each --try-ssid, "
+        "checking after each with a 2 MB upload; stops at the first that works",
+        "今 Wi-Fi が壊れていれば（上りの不良、または通信・DNS の停止）、Wi-Fi のオフ/オン、続いて各 --try-ssid を試す。"
+        "1 つごとに 2MB の送信で確かめ、直ったところで止める",
     ),
     "h_try_ssid": ("with --fix: a known network to join if Wi-Fi off/on doesn't help (repeatable, tried in order)",
                    "--fix と一緒に: オフ/オンで直らないときに接続する既知のネットワーク（複数指定可、指定順に試す）"),
-    "h_force": ("with --fix: run the remedies even if the uplink looks fine", "--fix と一緒に: 上りが正常でも試す"),
+    "h_force": ("with --fix: run the remedies even if Wi-Fi looks fine", "--fix と一緒に: 正常に見えても試す"),
     "h_lang": ("output language (default: from LANG)", "表示の言語（既定は LANG に従う）"),
     "h_help": ("show this help message and exit", "このヘルプを表示して終了する"),
     "h_version": ("show the version and exit", "バージョンを表示して終了する"),
@@ -203,18 +206,24 @@ MESSAGES = {
     "fix_up_ok": ("HTTP {code} {mbps:.1f} Mbps", "HTTP {code} {mbps:.1f} Mbps"),
     "fix_rt": ("{txr}/{txf} = {pct:.0f}%", "{txr}/{txf} = {pct:.0f}%"),
     "fix_rt_few": ("too few frames ({txf})", "フレームが少なく判定外（{txf}）"),
+    "fix_stalls": (" / DNS or datapath stalls in {n} s", " / DNS・通信の停止 {n} 秒分"),
     "state_ok": ("OK", "正常"),
     "state_broken": ("BROKEN (strong signal, failing uplink)", "異常（電波は強いのに上りが壊れている）"),
+    "state_stalled": (
+        "STALLED (strong signal and few retransmissions, but traffic/DNS does not get through)",
+        "停止（電波は強く再送も少ないのに、通信・DNS が通らない）",
+    ),
     "state_weak": ("weak signal", "電波が弱い"),
     "state_no_wifi": ("not connected to Wi-Fi", "Wi-Fi につながっていない"),
     "fix_before": ("- now: {res}", "- 現在: {res}"),
     "fix_after": ("  after: {res}", "  結果: {res}"),
-    "fix_skip_ok": ("- The uplink works. Nothing to fix. (--force runs the remedies anyway)",
-                    "- 上りは正常です。直すものはありません（--force を付けると、それでも試します）"),
+    "fix_skip_ok": ("- Wi-Fi works. Nothing to fix. (--force runs the remedies anyway)",
+                    "- Wi-Fi は正常です。直すものはありません（--force を付けると、それでも試します）"),
     "fix_skip_weak": ("- The signal is weak, which explains the retransmissions. Move closer to the access point.",
                       "- 電波が弱く、再送の多さはそれで説明がつきます。アクセスポイントに近づいてください。"),
     "fix_skip_no_wifi": ("- Not connected to Wi-Fi. Join a network first.",
                          "- Wi-Fi につながっていません。先にネットワークに接続してください。"),
+    "step_check": ("checking the current state", "現在の状態の確認"),
     "step_power": ("Wi-Fi off/on", "Wi-Fi のオフ/オン"),
     "step_join": ("join {ssid}", "{ssid} に接続"),
     "fix_try": ("- trying: {name}", "- 試す: {name}"),
@@ -234,6 +243,15 @@ MESSAGES = {
     "fix_hint_ssid": (
         "- Next time, add --try-ssid with another known network (e.g. the 2.4 GHz SSID of the same router) to try more.",
         "- 次回は --try-ssid で別の既知のネットワーク（同じルーターの 2.4GHz の SSID など）を指定すると、試す方法が増えます。",
+    ),
+    "fix_switch_network": (
+        "- To get back online right now, switch to a different network such as iPhone tethering (Personal Hotspot), "
+        "or plug in a cable.",
+        "- 今すぐ通信したいときは、iPhone のテザリング（インターネット共有）など別のネットワークに切り替えるか、有線をつないでください。",
+    ),
+    "fix_interrupted": (
+        "- Interrupted during: {name}. What was tried so far is in the record.",
+        "- 「{name}」の途中で中断しました。ここまでに試したことは記録に残っています。",
     ),
     "fix_log": ("Record: {path}", "記録: {path}"),
     "na": ("none", "なし"),
@@ -311,12 +329,16 @@ class Parsed:
     minutes: dict[str, Minute]
     events: list[Event]
     restarts: list[str]  # timestamps where airportd's PID changed (reboot or restart)
+    # seconds (YYYY-MM-DD HH:MM:SS) in which airportd reported a DNS failure or a datapath stall:
+    # traffic stops although the radio link itself looks fine
+    stalls: list[str] = field(default_factory=list)
 
 
 def parse(text: str) -> Parsed:
     minutes: dict[str, Minute] = defaultdict(Minute)
     events: list[Event] = []
     restarts: list[str] = []
+    stalls: set[str] = set()
     last_pid: str | None = None
     dhcp_init: str | None = None
 
@@ -354,6 +376,9 @@ def parse(text: str) -> Parsed:
             events.append((ts, t("ev_link_on")))
         elif "Auto-join aborted" in line and "System is sleeping" in line:
             events.append((ts, t("ev_sleep")))
+        elif proc == "airportd" and ("DNSFailureSymptom detected" in line or "for reason DatapathStall" in line):
+            # each stall is logged several times within the same second; count seconds
+            stalls.add(ts[:19])
         elif proc == "configd":
             if "link status inactive: en0" in line:
                 events.append((ts, t("ev_en0_inactive")))
@@ -380,7 +405,7 @@ def parse(text: str) -> Parsed:
         if dedup and dedup[-1][1] == msg and ts[:19] == dedup[-1][0][:19]:
             continue
         dedup.append((ts, msg))
-    return Parsed(dict(minutes), dedup, restarts)
+    return Parsed(dict(minutes), dedup, restarts, sorted(stalls))
 
 
 # ---------------------------------------------------------------------------
@@ -608,6 +633,7 @@ class Probe:
     txf: int
     txr: int
     rssi: float | None  # None when no LQM line was written (not associated)
+    stalls: int = 0     # seconds with a DNS failure / datapath stall reported by airportd meanwhile
 
     @property
     def ratio(self) -> float | None:
@@ -615,7 +641,8 @@ class Probe:
 
     @property
     def state(self) -> str:
-        """ok, broken (the symptom), weak (signal explains it) or no_wifi."""
+        """ok, broken (failing uplink), stalled (traffic stops without retransmissions),
+        weak (signal explains it) or no_wifi."""
         r = self.ratio
         if self.code and (r is None or r < BAD_RETRANS):
             return "ok"
@@ -623,17 +650,26 @@ class Probe:
             return "no_wifi"
         if self.rssi <= GOOD_RSSI:
             return "weak"
-        return "broken"
+        if r is not None and r >= BAD_RETRANS:
+            return "broken"
+        # the upload failed, yet the radio is not retransmitting much: something above the
+        # radio (datapath, DNS) is stuck, a different failure from the uplink retransmissions
+        return "stalled"
+
+
+# states that --fix tries to repair
+FIXABLE = ("broken", "stalled")
 
 
 def probe() -> Probe:
     start = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     code, mbps = upload()
     time.sleep(LQM_INTERVAL + 1)  # let airportd write the LQM line that covers the upload
-    minutes = parse(log_show(["--start", start])).minutes.values()
+    parsed = parse(log_show(["--start", start]))
+    minutes = parsed.minutes.values()
     rssi = [r for m in minutes for r in m.rssi]
     return Probe(code, mbps, sum(m.txf for m in minutes), sum(m.txr for m in minutes),
-                 sum(rssi) / len(rssi) if rssi else None)
+                 sum(rssi) / len(rssi) if rssi else None, len(parsed.stalls))
 
 
 def wait_for_ip(timeout: int = 30) -> bool:
@@ -668,7 +704,8 @@ def describe(p: Probe) -> str:
     r = p.ratio
     rt = t("fix_rt", txr=p.txr, txf=p.txf, pct=r * 100) if r is not None else t("fix_rt_few", txf=p.txf)
     rssi = f"{p.rssi:.0f} dBm" if p.rssi is not None else t("na")
-    return t("fix_probe", up=up, rt=rt, rssi=rssi, state=t(f"state_{p.state}"))
+    stalls = t("fix_stalls", n=p.stalls) if p.stalls else ""
+    return t("fix_probe", up=up, rt=rt + stalls, rssi=rssi, state=t(f"state_{p.state}"))
 
 
 def record(step: str, p: Probe | None, note: str = "") -> None:
@@ -676,7 +713,7 @@ def record(step: str, p: Probe | None, note: str = "") -> None:
     fields = [dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), step]
     if p:
         fields += [p.state, f"http={p.code}", f"mbps={p.mbps:.1f}", f"txFrames={p.txf}", f"txRetrans={p.txr}",
-                   f"rssi={'' if p.rssi is None else round(p.rssi)}"]
+                   f"rssi={'' if p.rssi is None else round(p.rssi)}", f"stalls={p.stalls}"]
     if note:
         fields.append(note)
     with open(os.path.join(log_dir(), "fix.log"), "a") as f:
@@ -685,29 +722,38 @@ def record(step: str, p: Probe | None, note: str = "") -> None:
 
 def run_fix(ssids: list[str], force: bool) -> list[str]:
     out = ["", t("fix_header")]
-    before = probe()
-    out.append(t("fix_before", res=describe(before)))
-    record("before", before)
-    if before.state != "broken" and not force:
-        return out + [t(f"fix_skip_{before.state}")]
+    log_line = t("fix_log", path=os.path.join(log_dir(), "fix.log"))
+    # (id written to fix.log regardless of language, name shown to the user)
+    current = ("before", t("step_check"))
+    try:
+        before = probe()
+        out.append(t("fix_before", res=describe(before)))
+        record("before", before)
+        if before.state not in FIXABLE and not force:
+            return out + [t(f"fix_skip_{before.state}")]
 
-    # (id written to fix.log regardless of language, name shown to the user, action)
-    steps: list[tuple[str, str, callable]] = [("power-cycle", t("step_power"), power_cycle)]
-    steps += [(f"join:{s}", t("step_join", ssid=s), lambda s=s: join(s)) for s in ssids]
-    for step_id, name, action in steps:
-        out.append(t("fix_try", name=name))
-        ok, detail = action()
-        if not ok:
-            out.append(t("fix_step_failed", detail=detail))
-            record(step_id, None, detail)
-            continue
-        after = probe()
-        out.append(t("fix_after", res=describe(after)))
-        record(step_id, after)
-        if after.state == "ok":
-            return out + [t("fix_fixed", name=name), t("fix_log", path=os.path.join(log_dir(), "fix.log"))]
+        steps: list[tuple[str, str, callable]] = [("power-cycle", t("step_power"), power_cycle)]
+        steps += [(f"join:{s}", t("step_join", ssid=s), lambda s=s: join(s)) for s in ssids]
+        for step_id, name, action in steps:
+            current = (step_id, name)
+            out.append(t("fix_try", name=name))
+            # write what is about to be tried first, so it is recorded even if the run is cut short
+            record(step_id, None, "trying")
+            ok, detail = action()
+            if not ok:
+                out.append(t("fix_step_failed", detail=detail))
+                record(step_id, None, detail)
+                continue
+            after = probe()
+            out.append(t("fix_after", res=describe(after)))
+            record(step_id, after)
+            if after.state == "ok":
+                return out + [t("fix_fixed", name=name), log_line]
+    except KeyboardInterrupt:
+        record(current[0], None, "interrupted")
+        return out + [t("fix_interrupted", name=current[1]), t("fix_switch_network"), log_line]
     hint = [] if ssids else [t("fix_hint_ssid")]
-    return out + [t("fix_give_up")] + hint + [t("fix_log", path=os.path.join(log_dir(), "fix.log"))]
+    return out + [t("fix_give_up"), t("fix_switch_network")] + hint + [log_line]
 
 
 def build_parser() -> argparse.ArgumentParser:

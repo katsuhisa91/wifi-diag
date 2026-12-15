@@ -40,6 +40,20 @@ def configd(ts, msg, pid=343):
     return f"{ts} Df configd[{pid}:bd70b] [com.apple.IPConfiguration:Server] {msg}"
 
 
+def stall_dns(ts, pid=443):
+    return (
+        f"{ts} Df airportd[{pid}:84a566] (IO80211) DNSFailureSymptom detected on 'en0', "
+        f"notifying WiFiUsageMonitor w/fault:'kWiFiUsageFaultReasonSlowWiFiDnsFailure'"
+    )
+
+
+def stall_datapath(ts, pid=443):
+    return (
+        f"{ts} Df airportd[{pid}:847a3a] (WiFiPolicy) -[WiFiUsageLQMWindowAnalysis initWithRollingWindow:"
+        f"andReason:andContext:andTimestamp:onQueue:] - Won't Create Analysis (downsampling) for reason DatapathStall"
+    )
+
+
 def five_second_samples(minute, n=12, **kw):
     """n LQM samples in one minute, like airportd writes every 5 seconds."""
     return [lqm(f"{minute}:{s * 5:02d}.000", **kw) for s in range(n)]
@@ -134,6 +148,21 @@ class ParseTest(unittest.TestCase):
         parsed = wd.parse(text)
         self.assertEqual(parsed.minutes, {})
         self.assertEqual(parsed.events, [])
+        self.assertEqual(parsed.stalls, [])
+
+    def test_dns_failures_and_datapath_stalls_are_counted_per_second(self):
+        text = "\n".join([
+            stall_dns("2026-12-15 09:09:34.901"),
+            stall_dns("2026-12-15 09:09:34.901").replace("(IO80211)", "[com.apple.WiFiManager:] <airport[443]>"),
+            stall_datapath("2026-12-15 09:09:34.927"),
+            stall_dns("2026-12-15 09:09:36.078"),
+            # the periodic usage summary mentions the counter name, but is not a stall by itself
+            "2026-12-15 09:09:40.000 Sd airportd[443:0] (X) -[WiFiUsageSession _generateState] Device "
+            "FaultReasonL2DatapathStallCount = 3;",
+        ])
+        parsed = wd.parse(text)
+        self.assertEqual(parsed.stalls, ["2026-12-15 09:09:34", "2026-12-15 09:09:36"])
+        self.assertEqual(parsed.events, [], "stalls are counted, not listed as events")
 
 
 class VerdictTest(unittest.TestCase):
@@ -276,18 +305,42 @@ def probe_result(state):
         "broken": wd.Probe("200", 0.4, 700, 500, -32.0),
         "weak": wd.Probe(None, 0.0, 300, 200, -78.0),
         "no_wifi": wd.Probe(None, 0.0, 0, 0, None),
+        # 2026-12-15: upload failed at -49 dBm with 86/1014 = 8% retransmissions, DNS failing
+        "stalled": wd.Probe(None, 0.0, 1014, 86, -49.0, 12),
     }[state]
 
 
 class ProbeTest(unittest.TestCase):
     def test_states(self):
-        self.assertEqual(probe_result("ok").state, "ok")
-        self.assertEqual(probe_result("broken").state, "broken")
-        self.assertEqual(probe_result("weak").state, "weak")
-        self.assertEqual(probe_result("no_wifi").state, "no_wifi")
+        for state in ("ok", "broken", "weak", "no_wifi", "stalled"):
+            self.assertEqual(probe_result(state).state, state)
 
-    def test_failed_upload_at_strong_signal_is_broken(self):
-        self.assertEqual(wd.Probe(None, 0.0, 20, 18, -35.0).state, "broken")
+    def test_failed_upload_with_high_retrans_is_broken(self):
+        self.assertEqual(wd.Probe(None, 0.0, 700, 500, -35.0).state, "broken")
+
+    def test_failed_upload_with_few_retrans_is_stalled_not_broken(self):
+        self.assertEqual(wd.Probe(None, 0.0, 1014, 86, -49.0).state, "stalled")
+
+    def test_failed_upload_with_too_few_frames_is_stalled(self):
+        self.assertEqual(wd.Probe(None, 0.0, 20, 18, -35.0).state, "stalled")
+
+    def test_describe_shows_stalls_only_when_there_are_some(self):
+        wd.set_lang("en")
+        self.assertIn("DNS or datapath stalls in 12 s", wd.describe(probe_result("stalled")))
+        self.assertIn("STALLED", wd.describe(probe_result("stalled")))
+        self.assertNotIn("stalls", wd.describe(probe_result("ok")))
+
+    def test_probe_counts_stalls_written_during_the_upload(self):
+        lines = "\n".join([
+            lqm("2026-12-15 09:12:00.000", rssi=-49, txf=1014, txr=86, ch=56, bw=40),
+            stall_dns("2026-12-15 09:12:01.000"),
+            stall_datapath("2026-12-15 09:12:01.010"),
+            stall_dns("2026-12-15 09:12:04.000"),
+        ])
+        with mock.patch("subprocess.run", return_value=mock.Mock(returncode=28, stdout=b"000 0")), \
+                mock.patch.object(wd, "log_show", return_value=lines), mock.patch("time.sleep"):
+            p = wd.probe()
+        self.assertEqual((p.code, p.stalls, p.state), (None, 2, "stalled"))
 
     def test_upload_ok_with_too_few_frames_is_ok(self):
         self.assertEqual(wd.Probe("200", 9.0, 10, 9, -35.0).state, "ok")
@@ -370,6 +423,35 @@ class FixTest(unittest.TestCase):
         self.assertIn("Reboot the Mac", out)
         self.assertIn("sudo killall airportd", out)
         self.assertIn("--try-ssid", out, "without SSIDs, suggest adding one")
+        self.assertIn("iPhone tethering", out)
+
+    def test_stalled_is_repaired_too(self):
+        out, _, power_cycle, _ = self.run_fix(["stalled", "ok"])
+        self.assertIn("STALLED", out)
+        power_cycle.assert_called_once()
+        self.assertIn("Fixed by: Wi-Fi off/on", out)
+
+    def test_stalled_that_off_on_does_not_fix_suggests_another_network(self):
+        out, _, _, _ = self.run_fix(["stalled", "stalled"])
+        self.assertIn("iPhone tethering", out)
+        self.assertEqual([line.split("\t")[1:3] for line in self.fix_log()],
+                         [["before", "stalled"], ["power-cycle", "trying"], ["power-cycle", "stalled"]])
+        self.assertIn("stalls=12", self.fix_log()[0])
+
+    def test_interrupt_during_a_step_is_recorded(self):
+        with mock.patch.object(wd, "probe", side_effect=[probe_result("stalled"), KeyboardInterrupt]), \
+                mock.patch.object(wd, "power_cycle", return_value=(True, "")):
+            out = "\n".join(wd.run_fix([], False))
+        self.assertIn("Interrupted during: Wi-Fi off/on", out)
+        self.assertIn("iPhone tethering", out)
+        self.assertEqual([line.split("\t")[1:3] for line in self.fix_log()],
+                         [["before", "stalled"], ["power-cycle", "trying"], ["power-cycle", "interrupted"]])
+
+    def test_interrupt_during_the_first_check_is_recorded(self):
+        with mock.patch.object(wd, "probe", side_effect=KeyboardInterrupt):
+            out = "\n".join(wd.run_fix([], False))
+        self.assertIn("Interrupted during: checking the current state", out)
+        self.assertEqual([line.split("\t")[1:3] for line in self.fix_log()], [["before", "interrupted"]])
 
     def test_force_runs_even_when_ok(self):
         out, _, power_cycle, _ = self.run_fix(["ok", "ok"], force=True)
@@ -380,14 +462,16 @@ class FixTest(unittest.TestCase):
         self.run_fix(["broken", "broken", "ok"], ssids=["Home-2G"])
         log = self.fix_log()
         self.assertEqual([line.split("\t")[1:3] for line in log],
-                         [["before", "broken"], ["power-cycle", "broken"], ["join:Home-2G", "ok"]])
+                         [["before", "broken"], ["power-cycle", "trying"], ["power-cycle", "broken"],
+                          ["join:Home-2G", "trying"], ["join:Home-2G", "ok"]])
         self.assertIn("txRetrans=500", log[0])
 
     def test_record_does_not_depend_on_language(self):
         wd.set_lang("ja")
         out, _, _, _ = self.run_fix(["broken", "ok"])
         self.assertIn("直った方法: Wi-Fi のオフ/オン", out)
-        self.assertEqual(self.fix_log()[1].split("\t")[1], "power-cycle")
+        self.assertEqual([line.split("\t")[1] for line in self.fix_log()[1:]], ["power-cycle", "power-cycle"])
+        self.assertEqual(self.fix_log()[1].split("\t")[2], "trying")
 
     def test_japanese_fix_output(self):
         wd.set_lang("ja")
@@ -395,6 +479,7 @@ class FixTest(unittest.TestCase):
         self.assertIn("異常（電波は強いのに上りが壊れている）", out)
         self.assertIn("試す: Home-2G に接続", out)
         self.assertIn("Mac を再起動してください", out)
+        self.assertIn("iPhone のテザリング", out)
         self.assertNotIn("--try-ssid で", out, "the SSID hint is only for runs without --try-ssid")
 
     def test_join_treats_networksetup_output_as_failure(self):
